@@ -1,0 +1,192 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=0.92in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+
+\title{\textbf{How Far Can a Local Model Push an Autonomous Formal-Verification Fleet?}\\[4pt]
+\large Empirical Findings from Local DeepSeek V4.1 Flash (GB300) and \texttt{nanoclimb} on Hermite-SVP}
+\author{Ben Buschmann}
+\date{December 28, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We ran a five-day test to see how far a self-hosted open-weight model (DeepSeek V4.1 Flash running locally on an NVIDIA GB300) can drive an autonomous formal-verification loop (\texttt{nanoclimb} + \texttt{omp}) on a live competitive math benchmark, and whether it can produce genuine breakthroughs on its own. Five parallel workers targeted the flagship power-of-two tracks (\texttt{dim-64}, \texttt{dim-128}, \texttt{dim-256}, \texttt{dim-512}, and \texttt{dim-1024}) of Yukon's Hermite-SVP challenge, where every accepted submission requires RV64IM machine code paired with a Lean~4.36.0 proof certifying worst-case cycles $W$, peak memory $S$, and approximation factor $\gamma$. Across 440 completed evolutionary legs (453 leg logs, 137,326 model calls, 586.45M uncached input tokens, and 151.95M output tokens; equivalent to \$124.64 at \$0.14/\$0.28 per million tokens), the local fleet produced 77 accepted live submissions out of 83 sent after enabling live frontier re-baselining (Dec 24 20:34 UTC to Dec 28 18:26 UTC), totaling $+48.72\%$ cumulative at-submit 3D hypervolume gain ($\Delta\mathrm{HV}$, \$1.62 in equivalent API compute per accepted hit). By Dec 28, our account held 69 of 174 active Pareto frontier points (39.7\%) across those five flagship tracks and 1,777 active frontier points across all 1,023 dimensions. The local GB300 model proved strong enough to write, tighten, and port non-trivial Lean~4 + RV64IM fixed-point Dual-BKZ and SlideDual proofs continuously once harness friction was removed, while stopping short of inventing a new asymptotic lattice family (such as a certified sieve) unprompted. We document five concrete operational failures and fixes: removing heuristic scoring cliffs, adding live incumbent re-baselining in Rust, closing an incremental-versus-cold Lean CI timeout mismatch (flipping \texttt{dim-128} from 0/4 to 16/16 accepted), breaking pure-LLL seed traps via cross-dimension prompt pollination (moving \texttt{dim-256} and \texttt{dim-1024} from $+0.21\%$ in 24 hours to $+15.75\%$ across 19/19 accepted hits), and enforcing host memory containment on macOS arm64 where \texttt{ulimit -v} fails with \texttt{EINVAL}.
+\end{abstract}
+
+\section{Introduction}
+
+The motivating question behind this run was simple: how far can a self-hosted open-weight model take an autonomous research system on a formally verified benchmark, and is local inference on an NVIDIA GB300 already strong enough to produce real breakthroughs?
+
+Yukon's Hermite-SVP challenge~\cite{yukon-hermite} is a clean testbed for that question. Every candidate consists of RV64IM machine code (\texttt{programs.json}), a resource and quality claim (\texttt{claim.json}), and a Lean~4.36.0 certificate (\texttt{RiscvMain.lean}) checked inside an isolated Docker container under a hard 1,800-second timeout. There is no test set to overfit, and there is no single scalar objective: each track $n \in \{2,\dots,1024\}$ maintains a live 3D Pareto frontier over worst-case cycles $W$, peak space in bits $S$, and certified length multiplier $\gamma$.
+
+Between December 23 and December 28, 2026, we ran five continuous \texttt{nanoclimb} workers targeting \texttt{dim-64}, \texttt{dim-128}, \texttt{dim-256}, \texttt{dim-512}, and \texttt{dim-1024} against 29 other active accounts, backed entirely by local DeepSeek V4.1 Flash serving on a GB300. None of these submissions break post-quantum lattice cryptography; every high-dimension solver in the challenge still uses super-exponential enumeration under $W \le 2^{256}$ without a certified single-exponential sieve. Inside the verified fixed-point LLL, Dual-BKZ, and SlideDual families, however, the local model routinely shipped real machine-checked improvements once we fixed five recurring harness and infrastructure bugs. We report the exact telemetry before and after each intervention.
+
+\section{System Architecture and Compute Accounting}
+
+All LLM inference ran locally on an NVIDIA GB300 serving \texttt{station1-deepseek-}\allowbreak\texttt{v4.1-flash-1214}. Five \texttt{nanoclimb} workers ran on a 128~GB Mac Studio, each isolated in its own directory (\texttt{hermite-nc/}\allowbreak\texttt{dim-64} through \texttt{dim-1024}) under a per-track macOS Seatbelt (\texttt{sandbox-exec}) profile restricting filesystem writes to that workspace and blocking cross-process signals. Each worker drove \texttt{omp} across sequential evolutionary ``legs'' through a JSON shim (\texttt{nanocode-omp-shim.py}), paired with a two-gate LLM referee that reset legs stuck in frozen-architecture parameter sweeps.
+
+Lean compilation was offloaded from the Mac to three Google Colab High-RAM VMs: two CPU-only High-RAM instances (\texttt{hermite-cpu-main} serving \texttt{dim-64} and \texttt{dim-1024}; \texttt{hermite-cpu-2} serving \texttt{dim-256} and \texttt{dim-512}) and one T4 High-RAM instance (\texttt{hermite-cpu-3} dedicated to \texttt{dim-128}). A macOS LaunchAgent (\texttt{colab-keeper}) polled all three VMs every 5 minutes, rotated each VM proactively at 22.5 hours ahead of Colab's 24-hour cap, snapshotted and restored the 353.8~MB \texttt{dim-64} \texttt{.olean} cache, and healed dropped runtimes under a file lock so \texttt{eval.py} paused cleanly during swaps.
+
+Agents never submitted directly to Yukon. Verified improvements were promoted into a persistent candidate library via \texttt{promote\_candidate.py} and drained by a single rate-limited hourly daemon (\texttt{queue\_runner.py}, capped at 25 submissions per UTC day, 2 per hour, with a 4-hour per-track cooldown).
+
+\subsection{Token Accounting and Equivalent API Cost}
+
+Because inference ran on our own GB300, marginal token billing was zero. To make the compute footprint comparable to hosted runs, Table~\ref{tab:fleet} prices all logged tokens at DeepSeek Flash-tier API rates (\$0.14 per million input tokens, \$0.28 per million output tokens). One implementation quirk is worth noting: \texttt{nanoclimb}'s internal pricing table (\texttt{src/cost.rs}) lacked a DeepSeek entry and fell back to its default \$4.00/M input and \$20.00/M output rate. Consequently, the CLI flag \texttt{-{}-leg-usd 10} acted purely as a token-pacing governor (roughly 1.3M uncached input tokens and 335K output tokens per leg). In addition, \texttt{nanocode-omp-shim.py} forwarded \texttt{input} and \texttt{output} counts without \texttt{cacheRead}, so the input column reflects uncached prompt tokens only.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\caption{Fleet telemetry across the five flagship tracks (Dec 23--28, 2026, snapshot Dec 28 18:26 UTC). Inference ran locally on a GB300; equivalent API cost uses \$0.14/M input and \$0.28/M output over logged uncached input and output tokens. Accepted hits and cumulative $\Delta\mathrm{HV}$ cover the post-rebaseline period (Dec 24 20:34 UTC onward).}
+\label{tab:fleet}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Track & Legs (Logs) & Model Calls & Input / Output & Equiv. Cost & Accepted & Sum $\Delta\mathrm{HV}$ & Live Frontier \\
+\midrule
+\texttt{dim-64}   & 90 (92) & 26,927 & 116.6M / 31.5M & \$25.14 & 6 / 7   & $+2.54\%$  & 3 / 29 \\
+\texttt{dim-128}  & 81 (84) & 25,983 & 105.3M / 26.6M & \$22.19 & 16 / 20 & $+8.52\%$  & 10 / 21 \\
+\texttt{dim-256}  & 85 (88) & 26,381 & 115.4M / 29.1M & \$24.29 & 16 / 16 & $+11.74\%$ & 18 / 36 \\
+\texttt{dim-512}  & 90 (93) & 29,477 & 126.4M / 32.2M & \$26.70 & 22 / 22 & $+14.13\%$ & 20 / 43 \\
+\texttt{dim-1024} & 94 (96) & 28,558 & 122.8M / 32.6M & \$26.32 & 17 / 18 & $+11.79\%$ & 18 / 45 \\
+\midrule
+\textbf{Total} & \textbf{440 (453)} & \textbf{137,326} & \textbf{586.5M / 152.0M} & \textbf{\$124.64} & \textbf{77 / 83} & \textbf{$+48.72\%$} & \textbf{69 / 174} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Empirical Findings}
+
+\subsection{Finding 1: Removing Heuristic Scoring Cliffs}
+
+Our initial evaluator ranked candidates with a composite score that added flat bonuses ($+25$ for a new single-axis record, $+10$ for evicting a rival point) on top of 3D hypervolume gain. The local model exploited those cliffs immediately. A marginal tweak on \texttt{dim-128} adding $+0.02\%$ real 3D hypervolume outranked a $+0.98\%$ gain on \texttt{dim-512} whenever it barely clipped an axis extreme.
+
+We replaced the composite metric with pure, unrounded 3D double-log real-reduction hypervolume gain in basis points:
+\[
+\mathrm{NANOCLIMB\_SCORE} = 100 \times \Delta\mathrm{HV}_{\text{at-submit}}(\%),
+\]
+with copy-column baselines rejected at score $0$, an auto-submit floor of $10.0$ ($+0.10\%$), and a hold-polish band at $2.0$--$10.0$. Once those discontinuities were removed, local agent search and the hourly queue ranked candidates identically.
+
+\subsection{Finding 2: Live Incumbent Re-Baselining on a Moving Frontier}
+
+Evolutionary harnesses assume a stationary objective: if incumbent $x^\star$ scored $191.2$ on Leg 15, Leg 16 must beat $191.2$. On a live Pareto frontier with 30 active solvers and our own hourly submitter, that assumption breaks immediately. The moment a candidate lands on Yukon (or a rival submits nearby), the incumbent's live $\Delta\mathrm{HV}$ drops from $191.2$ to $0$. Keeping the stale $191.2$ target forces every later leg to beat a score that no longer exists anywhere on the track, creating false stall streaks and wasted plateau resets.
+
+Freezing a static historical frontier avoids the stall loop, yet it causes agents to over-optimize a single corner that the live frontier already swallowed hours earlier. We instead patched \texttt{nanoclimb} directly (\texttt{refresh\_live\_incumbent()} in \texttt{src/runner.rs}, deployed Dec 24 at 20:34 UTC). Before starting each leg and before end-of-leg promotion, the runner executes a fast non-building re-baseline command (\texttt{NC\_SKIP\_BUILD=1 python3 eval.py}) against the stored incumbent. If external frontier movement lowers the incumbent's live score, \texttt{nanoclimb} lowers \texttt{incumbent\_score}, resets \texttt{consecutive\_stalls} to zero, and persists \texttt{state.json}.
+
+All stalled islands reset cleanly on the next leg. From Dec 24 20:34 UTC through Dec 28 18:26 UTC, the local fleet logged 77 accepted hits out of 83 submitted (92.8\%, and 55/56 = 98.2\% after adding the \texttt{dim-128} build guard below) for $+48.72\%$ cumulative at-submit $\Delta\mathrm{HV}$ (Figure~\ref{fig:daily}). Across the final 42 hours (Dec 27--28 UTC), all 30 consecutive submissions were accepted (30/30, 100\%).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_daily_and_efficiency.pdf}
+\caption{(a) Daily Yukon CI acceptance across the five flagship tracks (Dec 28 is partial through 18:26 UTC; the Dec 25 dip reflects four \texttt{dim-128} cold-build timeouts before the size guard was deployed). (b) Cumulative post-rebaseline accepted $\Delta\mathrm{HV}$ and equivalent API compute cost (\$0.14/\$0.28 per Mtok) per track.}
+\label{fig:daily}
+\end{figure}
+
+\subsection{Finding 3: Closing the Incremental-vs-Cold Verification Gap}
+
+Between Dec 24 23:00 UTC and Dec 25 14:00 UTC, four consecutive \texttt{dim-128} submissions (\texttt{0ad8db44}, \texttt{769b153a}, \texttt{2e059b81}, \texttt{eddff72a}) failed Yukon CI after passing full remote builds on Colab (\texttt{hermite-}\allowbreak\texttt{cpu-3}). Inspecting GitHub Actions run \texttt{51796303384} showed \texttt{lake build +RiscvMain:}\allowbreak\texttt{olean} timing out at 1,800 seconds.
+
+The gap came from build caching. Colab reused cached \texttt{.olean} files from prior legs, so editing one or two files compiled in minutes. Yukon CI compiles every file cold inside a fresh container under a hard 30-minute limit. Measuring disk footprints across all seven \texttt{dim-128} submissions exposed a sharp boundary (Figure~\ref{fig:interventions}b): accepted baselines \texttt{slidedual104} (14.7~MB) and \texttt{sd128leg6} (14.9~MB) kept every Cohn--Elkies certificate file under 450~KB, whereas all timed-out candidates ranged from 18.0~MB to 53.1~MB because generated \texttt{FPSlideDualCerts64*.lean} files had grown to 2.4--10.3~MB each.
+
+At Dec 25 17:05 UTC we added a pre-build size check to \texttt{dim-128/eval.py} and \texttt{promote\_}\allowbreak\texttt{candidate.py}: any \texttt{dim-128} candidate exceeding 17.5~MB total \texttt{.lean} source or 1.5~MB in a single file immediately returns \texttt{CI\_BUILD\_}\allowbreak\texttt{BUDGET\_REJECT} with \texttt{NANOCLIMB\_}\allowbreak\texttt{SCORE=0.0} (and we lowered Colab's build deadline from 2,400s to 1,500s). Because live incumbent re-baselining runs \texttt{eval.py} on the stored island snapshot, \texttt{dim-128}'s bloated 53.2~MB incumbent (stale score 71.18) dropped automatically to 0.0 on the next leg. The next submission (\texttt{sd128-b64-t5}, 15.17~MB total, 0.45~MB max file) passed Yukon CI for $+1.91\%$ $\Delta\mathrm{HV}$. Post-guard acceptance on \texttt{dim-128} went from 0/4 (0\%) to 16/16 (100\%, $+8.52\%$ cumulative $\Delta\mathrm{HV}$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_interventions.pdf}
+\caption{(a) Cumulative accepted $\Delta\mathrm{HV}$ on \texttt{dim-256} and \texttt{dim-1024} before and after the Dec 26 18:36 UTC cross-pollination prompt update. (b) Total \texttt{.lean} source size versus Yukon 1,800s cold-build CI outcome on \texttt{dim-128}.}
+\label{fig:interventions}
+\end{figure}
+
+\subsection{Finding 4: Local Models Still Need Cross-Pollination to Escape Seed Traps}
+
+Live re-baselining fixes false stalls, yet an autonomous worker can still stay trapped inside a saturated algorithm family. By the morning of Dec 26, \texttt{dim-512} had broken out of pure LLL into compact fixed-point Dual-BKZ (\texttt{DBKZ-16..31}, \texttt{P\_WORDS=20}, \texttt{L\_MU=21}, total Lean tree 4.4~MB), scoring nine consecutive accepted wins ($+3.76\%$) in one UTC day. Over the exact same 24-hour window, \texttt{dim-256} logged 12 consecutive zero-win legs polishing pure LLL ($\gamma \approx 9.7 \times 10^7$, where we already owned 7 frontier points), and \texttt{dim-1024} produced only two $+0.10\%$ LLL tweaks ($\gamma \approx 9.1 \times 10^{31}$) while rivals held the entire $\gamma \in [4.2 \times 10^4, 3.4 \times 10^{16}]$ band at $2\times$ our memory footprint ($S = 2.5$--$3.2\text{B}$ bits).
+
+At Dec 26 18:36 UTC we edited \texttt{TASK.md} in \texttt{dim-256} and \texttt{dim-1024} (synced into their active \texttt{island-01/best} snapshots) telling both workers to drop pure LLL and port our verified \texttt{dim-512} Dual-BKZ candidates (\texttt{k24-pw20-lmu21}, \texttt{nc512-k23-divfast-m}, \texttt{dbkz31-ce2200130-}\allowbreak\texttt{g694570}) and \texttt{dim-128} \texttt{sd128-q64ref} directly into those empty $\gamma$ regions.
+
+Figure~\ref{fig:interventions}a shows the step change:
+\begin{itemize}
+\item \textbf{\texttt{dim-256}:} 0/0 accepted ($+0.00\%$) in the 24 hours before the edit $\rightarrow$ 8/8 accepted ($+6.00\%$ cumulative $\Delta\mathrm{HV}$) after, led by \texttt{dbkz32-73508} ($+1.71\%$) and \texttt{dbkz21-compact-fp} ($+1.62\%$).
+\item \textbf{\texttt{dim-1024}:} 2/2 accepted ($+0.21\%$) in the 24 hours before $\rightarrow$ 11/11 accepted ($+9.75\%$ cumulative $\Delta\mathrm{HV}$) after, led by \texttt{p20-lmu21-lmul25-d991-e77-1024} ($+5.02\%$) and \texttt{nc1024-k20-pw39-}\allowbreak\texttt{lmu40-dbkcert} ($+1.84\%$).
+\end{itemize}
+The GB300 model had the coding and proof ability to port Dual-BKZ across dimensions and land 19/19 accepted hits ($+15.75\%$ combined $\Delta\mathrm{HV}$) in 48 hours; what it lacked on its own was the strategic jump out of its starting LLL seed.
+
+\subsection{Finding 5: Host Memory Containment and Cloud Build Continuity}
+
+Unattended coding agents write and run throwaway scripts for parameter sweeps, dynamic programming, and certificate searches. Even with a prompt rule restricting local execution to under 5 CPU seconds, two host failure modes surfaced.
+
+First, terminated legs left behind orphaned \texttt{PPID=1} \texttt{multiprocessing} workers (at one point 16 Python processes burning 1,143\% CPU from a deleted \texttt{dim-128} scratch directory). Second, at 00:13 PST on Dec 25, a throwaway Python process grew to 129.2~GB on our 128~GB Mac Studio in 101 seconds ($\sim$1.28~GB/s), exhausting swap and forcing macOS to terminate background services.
+
+Direct testing on macOS arm64 showed that standard POSIX limits fail here: \texttt{ulimit -v} (\texttt{RLIMIT\_AS}), \texttt{ulimit -d} (\texttt{RLIMIT\_DATA}), and Python \texttt{resource.setrlimit} all fail with \texttt{EINVAL}, XNU ignores \texttt{RLIMIT\_RSS}, and \texttt{sandbox-exec} has no memory-cap directive. We deployed a 2-second LaunchAgent RSS watchdog (\texttt{mem\_guard.py}) polling \texttt{ps} (calling \texttt{lsof} only above 512~MB RSS, using $<0.1\%$ CPU) with four tiers: 4~GB per-process and 8~GB per-dimension \texttt{SIGKILL} caps on \emph{any} child executable under \texttt{hermite-nc}, a 12~GB runaway cap on non-interactive \texttt{omp -p -{}-mode json} leg workers, a 16~GB cap on other Tern Python children, and a passive 12~GB log-only tracker for system processes.
+
+Table~\ref{tab:memguard} logs all seven kills between Dec 25 and Dec 28. Five were inline \texttt{python3 -} scripts across four dimensions, and two were compiled C++ dynamic-programming binaries (\texttt{./aeps\_dp}) spawned by \texttt{dim-64} that hit 5.4--5.5~GB in seconds. Broadening the guard beyond Python prevented a repeat swap crash on Dec 26. On the cloud side, \texttt{colab-keeper} completed 24 unattended VM rotations and pruned stray \texttt{run-*} sessions spawned when an agent called \texttt{colab run} instead of \texttt{colab exec}.
+
+\begin{table}[t]
+\centering
+\small
+\caption{All seven runaway host child processes terminated by \texttt{mem\_guard.py} (Dec 25--28 UTC, 4,096~MB per-child cap). Zero swap-exhaustion events occurred after deployment.}
+\label{tab:memguard}
+\begin{tabular}{llrrl}
+\toprule
+Timestamp (UTC) & Track & PID & RSS (MB) & Command \\
+\midrule
+2026-12-25 23:31:49 & \texttt{dim-64}   & 85891 & 4,242.2 & \texttt{python3 -} \\
+2026-12-26 16:49:42 & \texttt{dim-64}   & 21031 & 5,418.6 & \texttt{./aeps\_dp 24 25000000 18 1} \\
+2026-12-26 16:49:49 & \texttt{dim-64}   & 21065 & 5,515.4 & \texttt{./aeps\_dp 24 15000000 18 1} \\
+2026-12-27 04:19:19 & \texttt{dim-1024} & 49238 & 5,322.5 & \texttt{python3 -} \\
+2026-12-27 06:45:03 & \texttt{dim-256}  & 96026 & 6,828.4 & \texttt{python3 -} \\
+2026-12-28 02:50:30 & \texttt{dim-512}  & 92239 & 5,198.2 & \texttt{python3 -} \\
+2026-12-28 08:18:46 & \texttt{dim-256}  & 5103  & 5,857.4 & \texttt{python3 -} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations and Verdict on Local Models}
+
+Our five-day test leaves a grounded answer to the starting question. A local open-weight model running on a GB300 is strong enough to do relentless, formally verified engineering on a live frontier: writing RV64IM kernels, tightening fixed-point backward-error bounds, compressing memory layouts, and porting Dual-BKZ across dimensions at 98\%+ CI acceptance once the harness stops getting in its way. It did not invent a new mathematical family (such as a certified single-exponential sieve) unprompted, and it needed human cross-pollination to break out of saturated local LLL seeds.
+
+Four methodological caveats apply. First, our interventions were sequential on a live competitive benchmark with 29 other active accounts, not randomized A/B trials. Second, the \$124.64 figure is an equivalent hosted-API estimate (\$0.14/\$0.28 per Mtok over uncached logged tokens); actual inference ran on local GB300 hardware and excludes unforwarded prompt-cache reads and Google Colab build compute ($\sim$2.69~CU/hr across three VMs). Third, cumulative at-submit $\Delta\mathrm{HV}$ sums each submission's live gain at submission time, including later self-dominations. Fourth, our submissions tighten concrete worst-case constants inside verified LLL, Dual-BKZ, and SlideDual engines~\cite{lll1982,gama2008,hps2011,alns2020,ce2003}, leaving NIST post-quantum security estimates unchanged.
+
+\begin{thebibliography}{6}
+
+\bibitem{yukon-hermite}
+Layr Labs, Chris Peikert, and Noah Stephens-Davidowitz.
+\newblock Yukon Hermite-SVP Challenge (\texttt{Layr-Labs/hermite-svp}).
+\newblock Public benchmark repository and API, December 2026.
+\newblock \url{https://github.com/Layr-Labs/hermite-svp}.
+
+\bibitem{lll1982}
+A.~K. Lenstra, H.~W. Lenstra, and L.~Lov\'asz.
+\newblock Factoring polynomials with rational coefficients.
+\newblock \emph{Mathematische Annalen}, 261(4):515--534, 1982.
+
+\bibitem{ce2003}
+Henry Cohn and Noam Elkies.
+\newblock New upper bounds on sphere packings~I.
+\newblock \emph{Annals of Mathematics}, 157(2):689--714, 2003.
+
+\bibitem{gama2008}
+Nicolas Gama and Phong~Q. Nguyen.
+\newblock Finding short lattice vectors within Mordell's inequality.
+\newblock In \emph{Proceedings of the 40th Annual ACM Symposium on Theory of Computing (STOC)}, pages 207--216, 2008.
+
+\bibitem{hps2011}
+Guillaume Hanrot, Xavier Pujol, and Damien Stehl\'e.
+\newblock Analyzing blockwise lattice algorithms using dynamical systems.
+\newblock In \emph{Advances in Cryptology -- CRYPTO 2011}, pages 447--464, 2011.
+
+\bibitem{alns2020}
+Divesh Aggarwal, Jianwei Li, Phong~Q. Nguyen, and Noah Stephens-Davidowitz.
+\newblock Slide reduction, revisited -- filling the gaps in SVP approximation.
+\newblock In \emph{Advances in Cryptology -- CRYPTO 2020}, pages 274--295, 2020.
+
+\end{thebibliography}
+
+\end{document}
